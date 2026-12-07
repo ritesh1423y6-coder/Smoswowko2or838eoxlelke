@@ -1,12 +1,15 @@
 import datetime
 import logging
 import os
+import queue
 import random
+import re
 import threading
+import time
 from typing import Any, Optional
 
 import telebot
-from pymongo import MongoClient
+from pymongo import MongoClient, UpdateOne
 from pymongo.collection import Collection
 from pymongo.database import Database as MongoDatabase
 from telebot import types
@@ -14,7 +17,10 @@ from telebot import types
 BOT_TOKEN = "9155850550:AAGYyJFxwaUGaDmYUMPe6RjFEJcTOZc6g2A"
 OWNER_ID = 8686340235
 COMMUNITY_URL = "https://t.me/Anonymous_coms"
-MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://Cricket_231:Rohit1616%40@zolmdho.mongodb.net/?appName=Cluster0")
+MONGO_URI = os.environ.get(
+    "MONGO_URI",
+    "mongodb+srv://Cricket_231:Rohit1616%40@zolmdho.mongodb.net/?appName=Cluster0",
+)
 MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", "stranger_chat_bot")
 
 FREE_DAILY_SEARCHES = 40
@@ -22,12 +28,18 @@ PREMIUM_DAILY_SEARCHES = 180
 MAX_BLOCK_LIMIT = 40
 PREMIUM_STARS_PRICE = 75
 
-# Free users: gender-to-gender priority; opposite/random match sirf 15% chance (mushkil se)
+# Free users: gender-to-gender priority; opposite/random match sirf 15% chance
 FREE_CROSS_GENDER_CHANCE = 0.15
+
+# Fast in-memory cache settings (reduces DB round-trips during high traffic)
+USER_CACHE_TTL_SEC = 30.0
+BLOCK_CACHE_TTL_SEC = 30.0
+DB_FLUSH_INTERVAL_SEC = 1.5
+RELAY_WORKERS = 12
+LINK_BLOCK_MSG = "⚠️ Links are not allowed in chat. Your message was not sent."
 
 SUPPORTED_LANGS = {"en", "ru", "ar"}
 
-# Teeno languages ke liye timezones
 LANG_TIMEZONES: dict[str, datetime.tzinfo] = {
     "en": datetime.timezone(datetime.timedelta(hours=5, minutes=30), name="IST"),
     "ru": datetime.timezone(datetime.timedelta(hours=3), name="MSK"),
@@ -56,6 +68,15 @@ PREMIUM_EMOJIS: dict[str, str] = {
     "🔗": "6021344879689341042",
 }
 
+# Link / @username / t.me / domain / obfuscated link patterns
+URL_OR_BOT_REGEX = re.compile(
+    r"(?iu)"
+    r"(?:@[a-z0-9_]{3,})"
+    r"|(?:(?:https?|ftp|tg|ton|www)://\S+)"
+    r"|(?:t\.me/\S+|telegram\.me/\S+|telegram\.dog/\S+|x\.com/\S+|twitter\.com/\S+|instagram\.com/\S+|youtube\.com/\S+|youtu\.be/\S+|discord\.gg/\S+|wa\.me/\S+|bit\.ly/\S+|tinyurl\.com/\S+)"
+    r"|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|net|org|io|me|gg|tv|co|in|ru|xyz|pro|bot|app|link|site|online|store|club|live|dev|ai|sh|to|cc|tk|ml|ga|cf|gq)(?:/\S*)?)",
+)
+
 
 def pe(emoji_char: str) -> str:
     eid = PREMIUM_EMOJIS.get(emoji_char)
@@ -75,6 +96,107 @@ def now_for_lang(lang: Optional[str]) -> datetime.datetime:
 
 def today_str_for_lang(lang: Optional[str]) -> str:
     return now_for_lang(lang).date().isoformat()
+
+
+def _normalize_obfuscated_text(raw: str) -> str:
+    # Handles spaced/dotted/bracketed tricks like "t . me / abc", "example [dot] com", "@ my_bot", monospace/code formatting
+    cleaned = raw.replace("\u200b", "").replace("\ufeff", "")
+    cleaned = re.sub(r"\s*(\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\})\s*", ".", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*([./:@])\s*", r"\1", cleaned)
+    return cleaned
+
+
+def _collect_strings_from_obj(obj: Any, out: list[str]) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, str):
+        if obj.strip():
+            out.append(obj)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_strings_from_obj(v, out)
+        return
+    if isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            _collect_strings_from_obj(item, out)
+        return
+    # Telegram Telethon/PyTeleBot objects
+    for attr in ("url", "user", "username", "title", "sender_user", "chat", "sender_chat"):
+        val = getattr(obj, attr, None)
+        if val is not None:
+            _collect_strings_from_obj(val, out)
+
+
+def message_contains_link_or_bot(message: types.Message) -> bool:
+    candidates: list[str] = []
+
+    if message.text:
+        candidates.append(message.text)
+    if message.caption:
+        candidates.append(message.caption)
+
+    # Any text/url/code/pre/mention/text_link entities in text or caption
+    for ents in (message.entities, message.caption_entities):
+        if ents:
+            for ent in ents:
+                if getattr(ent, "url", None):
+                    candidates.append(str(ent.url))
+                u = getattr(ent, "user", None)
+                if u and getattr(u, "username", None):
+                    candidates.append(f"@{u.username}")
+                if message.text and getattr(ent, "offset", None) is not None and getattr(ent, "length", None) is not None:
+                    off = int(ent.offset)
+                    ln = int(ent.length)
+                    candidates.append(message.text[off : off + ln])
+                if message.caption and getattr(ent, "offset", None) is not None and getattr(ent, "length", None) is not None:
+                    off = int(ent.offset)
+                    ln = int(ent.length)
+                    candidates.append(message.caption[off : off + ln])
+
+    # Forwarded messages (including forwarded from bots/channels/users with usernames)
+    for fwd_attr in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name"):
+        val = getattr(message, fwd_attr, None)
+        if val is not None:
+            _collect_strings_from_obj(val, candidates)
+
+    # Reply / quote context if present
+    if getattr(message, "reply_to_message", None):
+        rt = message.reply_to_message
+        if getattr(rt, "text", None):
+            candidates.append(str(rt.text))
+        if getattr(rt, "caption", None):
+            candidates.append(str(rt.caption))
+        if getattr(rt, "from_user", None) and getattr(rt.from_user, "username", None):
+            candidates.append(f"@{rt.from_user.username}")
+
+    # Inline reply markup buttons if any
+    rm = getattr(message, "reply_markup", None)
+    if rm and getattr(rm, "keyboard", None):
+        for row in rm.keyboard:
+            for btn in row:
+                if getattr(btn, "url", None):
+                    candidates.append(str(btn.url))
+                if getattr(btn, "text", None):
+                    candidates.append(str(btn.text))
+
+    # Media metadata (document file_name, sticker emoji/set_name, audio title/performer)
+    if getattr(message, "document", None) and getattr(message.document, "file_name", None):
+        candidates.append(str(message.document.file_name))
+    if getattr(message, "sticker", None):
+        if getattr(message.sticker, "set_name", None):
+            candidates.append(str(message.sticker.set_name))
+        if getattr(message.sticker, "emoji", None):
+            candidates.append(str(message.sticker.emoji))
+
+    for item in candidates:
+        if URL_OR_BOT_REGEX.search(item):
+            return True
+        norm = _normalize_obfuscated_text(item)
+        if URL_OR_BOT_REGEX.search(norm):
+            return True
+
+    return False
 
 
 TEXTS: dict[str, dict[str, str]] = {
@@ -414,8 +536,9 @@ TEXTS: dict[str, dict[str, str]] = {
 }
 
 logging.basicConfig(level=logging.INFO)
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True, num_threads=16)
 lock = threading.RLock()
+relay_queue: queue.Queue[tuple[int, int, int, int]] = queue.Queue()
 
 
 # ==========================================
@@ -473,7 +596,7 @@ def safe_edit_text(
 
 
 # ==========================================
-# MONGODB DATABASE LAYER
+# FAST CACHED MONGODB LAYER + BATCH FLUSHER
 # ==========================================
 class MongoDB:
     def __init__(self, uri: str, db_name: str) -> None:
@@ -486,14 +609,63 @@ class MongoDB:
         except Exception:
             pass
 
-        self.client: MongoClient = MongoClient(uri, serverSelectionTimeoutMS=10000)
+        self.client: MongoClient = MongoClient(
+            uri,
+            serverSelectionTimeoutMS=8000,
+            maxPoolSize=50,
+            minPoolSize=5,
+            socketTimeoutMS=8000,
+            connectTimeoutMS=8000,
+        )
         self.db: MongoDatabase = self.client[db_name]
         self.users: Collection = self.db["users"]
         self.admins: Collection = self.db["admins"]
         self.blocks: Collection = self.db["blocks"]
         self.reports: Collection = self.db["reports"]
         self.settings: Collection = self.db["bot_settings"]
+
+        # In-memory caches
+        self._user_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._dirty_users: dict[int, dict[str, Any]] = {}
+        self._block_cache: dict[int, tuple[float, set[int]]] = {}
+        self._admin_cache: tuple[float, set[int]] = (0.0, set())
+        self._maint_cache: tuple[float, bool] = (0.0, False)
+
         self._init_defaults()
+        self._start_background_flusher()
+
+    def _start_background_flusher(self) -> None:
+        def _flusher_loop() -> None:
+            while True:
+                time.sleep(DB_FLUSH_INTERVAL_SEC)
+                try:
+                    self.flush_dirty_users()
+                except Exception as exc:
+                    logging.warning("Background flush error: %s", exc)
+
+        t = threading.Thread(target=_flusher_loop, daemon=True, name="mongo-flusher")
+        t.start()
+
+    def flush_dirty_users(self) -> None:
+        with lock:
+            if not self._dirty_users:
+                return
+            batch = dict(self._dirty_users)
+            self._dirty_users.clear()
+
+        ops: list[UpdateOne] = []
+        for uid, udoc in batch.items():
+            payload = {k: v for k, v in udoc.items() if k not in {"_id", "user_id"}}
+            ops.append(UpdateOne({"_id": int(uid)}, {"$set": payload}, upsert=True))
+
+        if ops:
+            try:
+                self.users.bulk_write(ops, ordered=False)
+            except Exception as exc:
+                logging.warning("Bulk user write failed, re-queuing: %s", exc)
+                with lock:
+                    for uid, udoc in batch.items():
+                        self._dirty_users.setdefault(uid, udoc)
 
     def _init_defaults(self) -> None:
         with lock:
@@ -510,25 +682,45 @@ class MongoDB:
                 )
 
     def is_maintenance(self) -> bool:
+        now_ts = time.monotonic()
         with lock:
+            ts, val = self._maint_cache
+            if now_ts - ts < 5.0:
+                return val
             doc = self.settings.find_one({"_id": "maintenance"})
-            return bool(doc and str(doc.get("value")) == "1")
+            flag = bool(doc and str(doc.get("value")) == "1")
+            self._maint_cache = (now_ts, flag)
+            return flag
 
     def toggle_maintenance(self) -> bool:
         current = self.is_maintenance()
         new_val = "0" if current else "1"
+        flag = new_val == "1"
         with lock:
             self.settings.update_one({"_id": "maintenance"}, {"$set": {"value": new_val}}, upsert=True)
-        return new_val == "1"
+            self._maint_cache = (time.monotonic(), flag)
+        return flag
 
     def is_owner(self, user_id: int) -> bool:
         return bool(OWNER_ID and int(user_id) == int(OWNER_ID))
 
+    def _refresh_admins_locked(self, now_ts: float) -> set[int]:
+        docs = list(self.admins.find({}, {"_id": 1}))
+        ids = {int(d["_id"]) for d in docs}
+        if OWNER_ID:
+            ids.add(int(OWNER_ID))
+        self._admin_cache = (now_ts, ids)
+        return ids
+
     def is_admin(self, user_id: int) -> bool:
         if self.is_owner(user_id):
             return True
+        now_ts = time.monotonic()
         with lock:
-            return self.admins.find_one({"_id": int(user_id)}) is not None
+            ts, admin_set = self._admin_cache
+            if now_ts - ts >= 15.0:
+                admin_set = self._refresh_admins_locked(now_ts)
+            return int(user_id) in admin_set
 
     def add_admin(self, target_id: int, added_by: int) -> bool:
         if int(target_id) == int(OWNER_ID):
@@ -539,6 +731,7 @@ class MongoDB:
                 {"$setOnInsert": {"added_by": int(added_by), "created_at": now_utc().isoformat()}},
                 upsert=True,
             )
+            self._refresh_admins_locked(time.monotonic())
             return res.upserted_id is not None
 
     def remove_admin(self, target_id: int) -> bool:
@@ -546,42 +739,66 @@ class MongoDB:
             return False
         with lock:
             res = self.admins.delete_one({"_id": int(target_id)})
+            self._refresh_admins_locked(time.monotonic())
             return res.deleted_count > 0
 
     def list_admins(self) -> list[int]:
         with lock:
-            docs = list(self.admins.find({}, {"_id": 1}).sort("_id", 1))
-            ids = [int(d["_id"]) for d in docs]
-        if OWNER_ID and int(OWNER_ID) not in ids:
-            ids.insert(0, int(OWNER_ID))
-        return ids
+            _, admin_set = self._admin_cache
+            if not admin_set:
+                admin_set = self._refresh_admins_locked(time.monotonic())
+            return sorted(admin_set)
 
-    def get_user(self, user_id: int) -> Optional[dict[str, Any]]:
+    def _normalize_user_doc(self, uid: int, doc: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        user = dict(doc)
+        user["_id"] = uid
+        user["user_id"] = uid
+        lang_code = str(user.get("lang") or "en")
+        today = today_str_for_lang(lang_code)
+        changed = False
+        if user.get("last_reset_date") != today:
+            default_quota = PREMIUM_DAILY_SEARCHES if user.get("is_premium") else FREE_DAILY_SEARCHES
+            user["searches_left"] = default_quota
+            user["last_reset_date"] = today
+            changed = True
+        return user, changed
+
+    def get_user(self, user_id: int, force_db: bool = False) -> Optional[dict[str, Any]]:
         uid = int(user_id)
+        now_ts = time.monotonic()
+
         with lock:
+            if not force_db and uid in self._user_cache:
+                ts, cached = self._user_cache[uid]
+                if now_ts - ts < USER_CACHE_TTL_SEC:
+                    user, changed = self._normalize_user_doc(uid, cached)
+                    if changed:
+                        self._user_cache[uid] = (now_ts, user)
+                        self._dirty_users[uid] = user
+                    return user
+
             doc = self.users.find_one({"_id": uid})
             if not doc:
+                if uid in self._dirty_users:
+                    user, _ = self._normalize_user_doc(uid, self._dirty_users[uid])
+                    self._user_cache[uid] = (now_ts, user)
+                    return user
                 return None
-            user = dict(doc)
-            user["user_id"] = uid
-            lang_code = str(user.get("lang") or "en")
-            today = today_str_for_lang(lang_code)
-            if user.get("last_reset_date") != today:
-                default_quota = PREMIUM_DAILY_SEARCHES if user.get("is_premium") else FREE_DAILY_SEARCHES
-                self.users.update_one(
-                    {"_id": uid},
-                    {"$set": {"searches_left": default_quota, "last_reset_date": today}},
-                )
-                user["searches_left"] = default_quota
-                user["last_reset_date"] = today
+
+            user, changed = self._normalize_user_doc(uid, doc)
+            self._user_cache[uid] = (now_ts, user)
+            if changed:
+                self._dirty_users[uid] = user
             return user
 
     def get_all_user_ids(self) -> list[int]:
+        self.flush_dirty_users()
         with lock:
             docs = list(self.users.find({}, {"_id": 1}))
             return [int(d["_id"]) for d in docs]
 
     def get_stats(self) -> dict[str, int]:
+        self.flush_dirty_users()
         with lock:
             total_users = int(self.users.count_documents({}))
             male_users = int(self.users.count_documents({"gender": "Male"}))
@@ -614,10 +831,14 @@ class MongoDB:
         uid = int(user_id)
         today = today_str_for_lang(lang)
         with lock:
-            self.users.update_one(
-                {"_id": uid},
-                {"$set": {"lang": lang, "last_reset_date": today}},
-            )
+            user = self.get_user(uid)
+            if user:
+                user["lang"] = lang
+                user["last_reset_date"] = today
+                self._user_cache[uid] = (time.monotonic(), user)
+                self._dirty_users[uid] = user
+            else:
+                self.users.update_one({"_id": uid}, {"$set": {"lang": lang, "last_reset_date": today}})
 
     def upsert_user(self, user_id: int, lang: str, age: int, gender: str, country: str) -> dict[str, Any]:
         uid = int(user_id)
@@ -626,71 +847,108 @@ class MongoDB:
         today = today_str_for_lang(lang_code)
         with lock:
             if existing:
-                self.users.update_one(
-                    {"_id": uid},
-                    {"$set": {"lang": lang_code, "age": int(age), "gender": str(gender), "country": str(country)}},
-                )
-            else:
-                self.users.insert_one(
+                updated = dict(existing)
+                updated.update(
                     {
                         "_id": uid,
+                        "user_id": uid,
                         "lang": lang_code,
                         "age": int(age),
                         "gender": str(gender),
                         "country": str(country),
-                        "searches_left": FREE_DAILY_SEARCHES,
-                        "last_reset_date": today,
-                        "is_premium": 0,
-                        "is_banned": 0,
-                        "likes": 0,
-                        "dislikes": 0,
-                        "created_at": now_utc().isoformat(),
                     }
                 )
-        return self.get_user(uid)  # type: ignore[return-value]
+            else:
+                updated = {
+                    "_id": uid,
+                    "user_id": uid,
+                    "lang": lang_code,
+                    "age": int(age),
+                    "gender": str(gender),
+                    "country": str(country),
+                    "searches_left": FREE_DAILY_SEARCHES,
+                    "last_reset_date": today,
+                    "is_premium": 0,
+                    "is_banned": 0,
+                    "likes": 0,
+                    "dislikes": 0,
+                    "created_at": now_utc().isoformat(),
+                }
+            self._user_cache[uid] = (time.monotonic(), updated)
+            self._dirty_users[uid] = updated
+        self.flush_dirty_users()
+        return dict(updated)
 
     def update_field(self, user_id: int, field: str, value: Any) -> None:
         allowed = {"lang", "age", "gender", "country", "searches_left", "is_premium", "is_banned", "likes", "dislikes"}
         if field not in allowed:
             return
         uid = int(user_id)
-        self.get_user(uid)
         with lock:
-            self.users.update_one({"_id": uid}, {"$set": {field: value}})
+            user = self.get_user(uid)
+            if not user:
+                return
+            updated = dict(user)
+            updated[field] = value
+            self._user_cache[uid] = (time.monotonic(), updated)
+            self._dirty_users[uid] = updated
 
     def activate_premium(self, user_id: int) -> dict[str, Any]:
         uid = int(user_id)
-        user = self.get_user(uid)
-        new_quota = max(int(user["searches_left"]) if user else 0, PREMIUM_DAILY_SEARCHES)
-        self.update_field(uid, "is_premium", 1)
-        self.update_field(uid, "searches_left", new_quota)
-        return self.get_user(uid)  # type: ignore[return-value]
+        with lock:
+            user = self.get_user(uid)
+            new_quota = max(int(user["searches_left"]) if user else 0, PREMIUM_DAILY_SEARCHES)
+            updated = dict(user or {"_id": uid, "user_id": uid})
+            updated["is_premium"] = 1
+            updated["searches_left"] = new_quota
+            self._user_cache[uid] = (time.monotonic(), updated)
+            self._dirty_users[uid] = updated
+        self.flush_dirty_users()
+        return dict(updated)
 
     def adjust_searches(self, user_id: int, delta: int) -> int:
         uid = int(user_id)
-        user = self.get_user(uid)
-        if not user:
-            return 0
-        max_cap = PREMIUM_DAILY_SEARCHES * 2 if user.get("is_premium") else FREE_DAILY_SEARCHES * 2
-        new_val = max(0, min(max_cap, int(user.get("searches_left", 0)) + int(delta)))
-        self.update_field(uid, "searches_left", new_val)
-        return new_val
+        with lock:
+            user = self.get_user(uid)
+            if not user:
+                return 0
+            max_cap = PREMIUM_DAILY_SEARCHES * 2 if user.get("is_premium") else FREE_DAILY_SEARCHES * 2
+            new_val = max(0, min(max_cap, int(user.get("searches_left", 0)) + int(delta)))
+            updated = dict(user)
+            updated["searches_left"] = new_val
+            self._user_cache[uid] = (time.monotonic(), updated)
+            self._dirty_users[uid] = updated
+            return new_val
 
     def add_rating(self, target_id: int, is_like: bool) -> int:
         uid = int(target_id)
-        user = self.get_user(uid)
-        if not user:
-            return 0
-        if is_like:
-            self.update_field(uid, "likes", int(user.get("likes", 0)) + 1)
-            return self.adjust_searches(uid, 2)
-        self.update_field(uid, "dislikes", int(user.get("dislikes", 0)) + 1)
-        return self.adjust_searches(uid, -2)
+        with lock:
+            user = self.get_user(uid)
+            if not user:
+                return 0
+            updated = dict(user)
+            if is_like:
+                updated["likes"] = int(updated.get("likes", 0)) + 1
+                self._user_cache[uid] = (time.monotonic(), updated)
+                self._dirty_users[uid] = updated
+                return self.adjust_searches(uid, 2)
+            updated["dislikes"] = int(updated.get("dislikes", 0)) + 1
+            self._user_cache[uid] = (time.monotonic(), updated)
+            self._dirty_users[uid] = updated
+            return self.adjust_searches(uid, -2)
 
     def get_blocked_ids(self, blocker_id: int) -> set[int]:
+        uid = int(blocker_id)
+        now_ts = time.monotonic()
         with lock:
-            docs = list(self.blocks.find({"blocker_id": int(blocker_id)}, {"blocked_id": 1}))
-            return {int(d["blocked_id"]) for d in docs}
+            if uid in self._block_cache:
+                ts, cached = self._block_cache[uid]
+                if now_ts - ts < BLOCK_CACHE_TTL_SEC:
+                    return set(cached)
+            docs = list(self.blocks.find({"blocker_id": uid}, {"blocked_id": 1}))
+            blocked = {int(d["blocked_id"]) for d in docs}
+            self._block_cache[uid] = (now_ts, blocked)
+            return set(blocked)
 
     def block_user(self, blocker_id: int, blocked_id: int, lang: str) -> tuple[bool, str]:
         uid_a = int(blocker_id)
@@ -708,11 +966,19 @@ class MongoDB:
                 {"$setOnInsert": {"created_at": now_utc().isoformat()}},
                 upsert=True,
             )
+            blocked.add(uid_b)
+            self._block_cache[uid_a] = (time.monotonic(), blocked)
         return True, tr(lang, "block_ok")
 
     def unblock_user(self, blocker_id: int, blocked_id: int) -> bool:
+        uid_a = int(blocker_id)
+        uid_b = int(blocked_id)
         with lock:
-            res = self.blocks.delete_one({"blocker_id": int(blocker_id), "blocked_id": int(blocked_id)})
+            res = self.blocks.delete_one({"blocker_id": uid_a, "blocked_id": uid_b})
+            if uid_a in self._block_cache:
+                _, cached = self._block_cache[uid_a]
+                cached.discard(uid_b)
+                self._block_cache[uid_a] = (time.monotonic(), cached)
             return res.deleted_count > 0
 
     def add_report(self, reporter_id: int, reported_id: int, reason: str = "Abuse / inappropriate behavior") -> None:
@@ -732,11 +998,34 @@ db = MongoDB(MONGO_URI, MONGO_DB_NAME)
 temp_lang: dict[int, str] = {}
 user_step: dict[int, str] = {}
 draft_profile: dict[int, dict[str, Any]] = {}
-edit_msg_target: dict[int, tuple[int, int]] = {}  # uid -> (chat_id, message_id)
+edit_msg_target: dict[int, tuple[int, int]] = {}
 waiting_users: dict[int, dict[str, Optional[str]]] = {}
 active_pairs: dict[int, int] = {}
 last_partners: dict[int, int] = {}
 relayed_messages: dict[tuple[int, int], int] = {}
+
+
+def _relay_worker() -> None:
+    while True:
+        sender_uid, partner_id, src_chat_id, src_msg_id = relay_queue.get()
+        try:
+            with lock:
+                if active_pairs.get(sender_uid) != partner_id:
+                    continue
+            copied = bot.copy_message(chat_id=partner_id, from_chat_id=src_chat_id, message_id=src_msg_id)
+            with lock:
+                relayed_messages[(sender_uid, copied.message_id)] = partner_id
+                if len(relayed_messages) > 5000:
+                    oldest = next(iter(relayed_messages))
+                    relayed_messages.pop(oldest, None)
+        except Exception as exc:
+            logging.debug("Relay copy failed (%s -> %s): %s", sender_uid, partner_id, exc)
+        finally:
+            relay_queue.task_done()
+
+
+for _i in range(RELAY_WORKERS):
+    threading.Thread(target=_relay_worker, daemon=True, name=f"relay-worker-{_i}").start()
 
 
 def tr(lang: Optional[str], key: str, **kwargs: Any) -> str:
@@ -1640,7 +1929,9 @@ def on_message(message: types.Message) -> None:
         bot.send_message(uid, f"{pe('🔗')} <b>{tr(lang, 'btn_community')}</b>\n{COMMUNITY_URL}")
         return
 
-    partner_id = active_pairs.get(uid)
+    with lock:
+        partner_id = active_pairs.get(uid)
+
     if not partner_id:
         user = db.get_user(uid)
         if not user:
@@ -1649,16 +1940,20 @@ def on_message(message: types.Message) -> None:
             bot.send_message(uid, tr(lang, "not_in_chat"), reply_markup=main_kb(lang))
         return
 
-    copied = bot.copy_message(chat_id=partner_id, from_chat_id=message.chat.id, message_id=message.message_id)
-    with lock:
-        relayed_messages[(uid, copied.message_id)] = partner_id
-        if len(relayed_messages) > 5000:
-            oldest = next(iter(relayed_messages))
-            relayed_messages.pop(oldest, None)
+    # Block ANY link, bot @username, forward source, quoted/replied link, or obfuscated domain
+    if message_contains_link_or_bot(message):
+        bot.send_message(uid, LINK_BLOCK_MSG)
+        return
+
+    # Offload network copy_message to worker pool so incoming messages never stall
+    relay_queue.put((uid, partner_id, message.chat.id, message.message_id))
 
 
 if __name__ == "__main__":
     if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         raise RuntimeError("BOT_TOKEN set karein pehle.")
-    logging.info("Starting stranger chat bot with MongoDB...")
-    bot.infinity_polling(skip_pending=True)
+    logging.info("Starting fast stranger chat bot with cached MongoDB...")
+    try:
+        bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+    finally:
+        db.flush_dirty_users()
