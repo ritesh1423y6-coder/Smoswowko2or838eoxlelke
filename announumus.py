@@ -16,7 +16,7 @@ from telebot import types
 
 BOT_TOKEN = "9155850550:AAGYyJFxwaUGaDmYUMPe6RjFEJcTOZc6g2A"
 OWNER_ID = 8686340235
-COMMUNITY_URL = "https://t.me/Anonymous_coms"
+COMMUNITY_URL = "https://t.me/cinexrc"
 MONGO_URI = os.environ.get(
     "MONGO_URI",
     "mongodb+srv://Cricket_231:Rohit1616%40@zolmdho.mongodb.net/?appName=Cluster0",
